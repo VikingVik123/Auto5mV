@@ -20,12 +20,12 @@ class Strat1:
         """Long: Supertrend up, volume above MA, and HVI in range."""
         d = self.data
         d.loc[
-	    (d["close"] > d["open"])
+            (d["close"] > d["open"])
             & (d["SUPERT_DIR"] == 1)
             & (d["VOL_MA"] < d["volume"])
             & (d["volume"] <= 3 * d["VOL_MA"]),
-            #& (d["HVI"] > 99.9)
-            #& (d["HVI"] < 400),
+            # & (d["HVI"] > 99.9)
+            # & (d["HVI"] < 400),
             "signal",
         ] = 1
         return d
@@ -34,13 +34,12 @@ class Strat1:
         """Short: mirror of the long conditions."""
         d = self.data
         d.loc[
-	    (d["close"] < d["open"])
+            (d["close"] < d["open"])
             & (d["SUPERT_DIR"] == -1)
             & (d["VOL_MA"] < d["volume"])
             & (d["volume"] <= 3 * d["VOL_MA"]),
-            #& (d["HVI"] > 99.9)
-	        #& (d["HVI"] < 400),
-            #& (d["VOL_MA"] < d["volume"]),
+            # & (d["HVI"] > 99.9)
+            # & (d["HVI"] < 400),
             "signal",
         ] = -1
         return d
@@ -91,11 +90,20 @@ class Strat1:
             for name in indicator_names
             if name in row.index and pd.notna(row[name])
         }
+        candle = {
+            "timestamp": timestamp_value,
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "volume": float(row["volume"]),
+        }
         payload = {
             "signal_id": signal_id,
             "pair": pair,
             "direction": direction,
             "entry_price": float(row["close"]),
+            "candle": candle,
             "indicator_values": indicator_values,
         }
 

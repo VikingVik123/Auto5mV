@@ -6,22 +6,24 @@ Paper trade engine.
   events     every action is published to the `trades` channel
 
 Risk model:
-  risk       = 10% of the portfolio wallet balance at entry (wallet 100 -> risk 10).
+  risk       = risk_fraction of the portfolio wallet balance at entry.
                This is the loss if the stop is hit, INCLUDING fees.
   entry      = ALWAYS a market order: long fills at the ask, short at the bid (taker fee)
-  SL         = Supertrend value from the signal; fills like a stop-market (taker fee)
+  SL         = the signal candle's extreme: LOW of the candle for longs, HIGH for shorts.
+               Fills like a stop-market (taker fee)
   size       = risk / (stop distance + fees per unit)  -> usually a leveraged position
-  TP         = the price where NET profit (after entry + exit fees) reaches the target,
-               capped at 3.0 x risk; fills like a limit order (maker fee)
-    partial    = close half the remainder at 1.0R, 1.9R, 2.8R, ...; trail SL to the prior level
-  wallet     = credited with the partial's net PnL at 1R, and with the remainder's net PnL
-               on TP/SL: wallet += price PnL - entry fee - exit fee
+  TP         = the price where NET profit (after entry + exit fees) reaches rr x risk (1.5R);
+               fills like a limit order (maker fee)
+  partials   = DISABLED by default (cfg.partials_enabled = False). The partial logic is still
+               in the code; enabling the flag brings it back.
+  wallet     = credited with the trade's net PnL on TP/SL:
+               wallet += price PnL - entry fee - exit fee
   levels     = always checked against the fill price: long needs SL < entry < TP,
                short needs TP < entry < SL. Anything else is rejected, never opened.
   open limits: at most `max_open_trades` trades at once, and at most ONE per pair.
                A signal for a pair that already has an open trade is saved but rejected.
   manual close: close_trade() / close_all() exit at market (taker fee), result = "mc"
-    reset:        reset_trades() deletes this portfolio's trade rows (refused while a trade is open)
+  reset:        reset_trades() deletes this portfolio's trade rows (refused while a trade is open)
 """
 
 import asyncio
@@ -78,10 +80,11 @@ class TradesOpenError(Exception):
 @dataclass(frozen=True)
 class EngineConfig:
     portfolio_id: str
-    risk_fraction: D = D("0.0025")          # risk 0.25% of the wallet per trade
-    rr: D = D("2.0")                      # fallback take-profit reward:risk
-    max_rr: D = D("10.0")                  # maximum take-profit reward:risk
-    partial_close_pct: D = D("50")        # close 50% at 1R
+    risk_fraction: D = D("0.0025")        # risk 0.25% of the wallet per trade
+    rr: D = D("1.5")                      # take-profit reward:risk
+    max_rr: D = D("1.5")                  # cap on reward:risk (same as rr)
+    partials_enabled: bool = False        # partial closes are disabled
+    partial_close_pct: D = D("50")        # only used if partials_enabled is True
     max_leverage: D = D("20")             # reject trades whose size needs more than this
     max_open_trades: int = 3              # three trades at a time
     taker_fee: D = D("0.0005")            # Kraken Futures, base tier (<$5M 30d volume): 0.05%
@@ -199,9 +202,16 @@ class TradeEngine:
 
     async def _execute(self, trade_id: UUID, sig: Signal) -> None:
         cfg = self.cfg
-        raw_sl = sig.stop_loss if sig.stop_loss is not None else sig.indicator_values.get("SUPERT")
+        long = sig.direction == "long"
+
+        # SL comes from the signal candle: LOW for longs, HIGH for shorts.
+        candle = getattr(sig, "candle", None)
+        if candle is None:
+            return await self._reject(trade_id, sig, "no signal candle in signal")
+        raw_sl = candle.low if long else candle.high
         if raw_sl is None:
-            return await self._reject(trade_id, sig, "no stop loss (SUPERT) in signal")
+            return await self._reject(trade_id, sig, "signal candle has no low/high")
+
         if sig.pair not in self.fetcher.symbols:
             return await self._reject(trade_id, sig, "pair is not configured in the data module")
 
@@ -232,7 +242,7 @@ class TradeEngine:
 
         # Entry is ALWAYS a market order: crosses the spread (long buys the ask,
         # short sells the bid) at the current price, and pays the taker fee.
-        price = await self._market_price(sig.pair, buy=sig.direction == "long")
+        price = await self._market_price(sig.pair, buy=long)
         if price is None:
             return await self._reject(trade_id, sig, "no live price available for market entry")
         if sig.entry_price:
@@ -241,31 +251,19 @@ class TradeEngine:
                 return await self._reject(trade_id, sig, f"price moved {drift:.2%} since the signal")
 
         sl = D(str(raw_sl))
-        long = sig.direction == "long"
         if (long and sl >= price) or (not long and sl <= price):
             return await self._reject(trade_id, sig, f"stop {sl} is on the wrong side of entry {price}")
 
         # Loss per unit if the stop hits: price distance + entry fee + stop-exit fee (both taker).
-        fee_t, fee_m = cfg.taker_fee, cfg.maker_fee
+        fee_t = cfg.taker_fee
         risk_per_unit = abs(price - sl) + fee_t * (price + sl)
 
-        # The strategy TP is used when supplied, but it can never exceed 3R.
-        # The 2R formula is retained as the fallback for legacy signals.
-        if sig.take_profit is not None:
-            tp = D(str(sig.take_profit))
-        elif long:
-            tp = (price * (1 + fee_t) + cfg.rr * risk_per_unit) / (1 - fee_m)
-        else:
-            tp = (price * (1 - fee_t) - cfg.rr * risk_per_unit) / (1 + fee_m)
+        # TP: the price where NET profit (after entry + exit fees) = cfg.rr x risk.
+        # Any take_profit on the signal is ignored.
+        tp = self._rr_price(price, risk_per_unit, cfg.rr, long)
 
-        max_tp = self._rr_price(price, risk_per_unit, cfg.max_rr, long)
-        if long:
-            tp = min(tp, max_tp)
-        else:
-            tp = max(tp, max_tp)
         # Final direction check on the fill price: long needs SL < entry < TP,
-        # short needs TP < entry < SL. The 3R clamp above only limits how FAR the TP is;
-        # it does not stop a strategy TP from sitting on the wrong side of entry.
+        # short needs TP < entry < SL.
         bad = self._check_levels(long, price, sl, tp)
         if bad:
             return await self._reject(trade_id, sig, bad)
@@ -319,9 +317,11 @@ class TradeEngine:
             return
 
         long = t.direction == "long"
+
+        # Partials are skipped entirely when disabled (max_stages = 0 -> loop never runs).
         max_stages = (
             int((self.cfg.max_rr - D("1")) / D("0.9")) + 1
-            if self.cfg.max_rr >= D("1") else 0
+            if self.cfg.partials_enabled and self.cfg.max_rr >= D("1") else 0
         )
         while t.partial_stage < max_stages:
             target_rr = D("1") + D("0.9") * t.partial_stage

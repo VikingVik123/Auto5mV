@@ -14,6 +14,19 @@ from pydantic import (
 )
 
 
+class Candle(BaseModel):
+    """The signal candle. The engine uses low (long) / high (short) as the stop loss."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    timestamp: str | None = None
+    open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    close: float | None = None
+    volume: float | None = None
+
+
 class Signal(BaseModel):
     """Normalized signal accepted from strategy streams or legacy Pub/Sub."""
 
@@ -25,6 +38,7 @@ class Signal(BaseModel):
     )
     stop_loss: float | None = None
     take_profit: float | None = None
+    candle: Candle | None = None
     raw_payload: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="before")
@@ -73,6 +87,7 @@ class Signal(BaseModel):
             entry_price=entry_price,
             stop_loss=stop_loss,
             take_profit=take_profit,
+            candle=packet.get("candle"),
             raw_payload=packet,
         )
 
@@ -95,7 +110,7 @@ class TradeRead(BaseModel):
     notional: float | None
     stop_loss: float | None
     take_profit: float | None
-    planned_rr: float               # target reward:risk (2.0)
+    planned_rr: float               # target reward:risk (1.5)
 
     exit_price: float | None
     entry_fee: float | None
@@ -156,14 +171,6 @@ class CloseAllResponse(BaseModel):
 class ResetTradesResponse(BaseModel):
     deleted: int
 
-
-class TradeEngineStart(BaseModel):
-    portfolio_id: UUID
-
-
-class TradeEngineStatus(BaseModel):
-    running: bool
-    portfolio_id: UUID | None = None
 
 class PortfolioOption(BaseModel):
     id: UUID

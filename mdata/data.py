@@ -45,7 +45,7 @@ class DataFrameF:
         "volume",
     ]
 
-    MIN_SYMBOLS = 2
+    MIN_SYMBOLS = 0
     MAX_SYMBOLS = 3
 
     MIN_TIMEFRAMES = 1
@@ -77,7 +77,7 @@ class DataFrameF:
 
         # Actual market data storage
         self.dataframes: dict[str, dict[str, pd.DataFrame]] = {}
-        self.exchange = ccxt.krakenfutures({
+        self.exchange = ccxt.binanceusdm({
             "options": {
                 "defaultType": "swap",
                 "defaultSubType": "linear",
